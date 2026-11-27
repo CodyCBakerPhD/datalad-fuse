@@ -24,11 +24,16 @@ Opening files: ``datalad_fuse.adapter``
 .. currentmodule:: datalad_fuse.adapter
 
 .. autoclass:: DatasetAdapter
-   :members: open, get_file_state, get_urls, clear, close
+   :members: open, get_file_state, get_urls, get_remote_content, clear, close
 
 .. autoclass:: RemoteFilesystemAdapter
-   :members: open, get_file_state, is_under_annex, get_commit_datetime,
-             resolve_dataset, get_dataset_path
+   :members: open, get_file_state, get_remote_content, is_under_annex,
+             get_commit_datetime, resolve_dataset, get_dataset_path
+
+.. autofunction:: get_shared_adapter
+
+.. autoclass:: RemoteContent
+   :members:
 
 .. autoclass:: FileState
    :members:
@@ -38,6 +43,8 @@ Opening files: ``datalad_fuse.adapter``
 .. autofunction:: resolve_backends
 
 .. autofunction:: create_backends
+
+.. autofunction:: is_annex_initialized
 
 .. note::
    Up to 0.7.0 these lived in ``datalad_fuse.fsspec``, and

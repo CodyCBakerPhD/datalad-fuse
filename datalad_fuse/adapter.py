@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
+from functools import cache
 from itertools import chain
 import json
 import logging
@@ -23,6 +26,7 @@ from botocore.config import Config as BotocoreConfig
 from datalad import cfg
 from datalad.distribution.dataset import Dataset
 from datalad.support.annexrepo import AnnexRepo
+from datalad.support.gitrepo import GitRepo
 from datalad.utils import get_dataset_root
 import methodtools
 
@@ -47,6 +51,18 @@ class FileState(Enum):
     #: The file is annexed and its content is present locally; it is read from
     #: disk.
     HAS_CONTENT = 3
+
+
+@dataclass(frozen=True)
+class RemoteContent:
+    """The content of an annexed file that is not present locally, as returned
+    by ``get_remote_content()``"""
+
+    #: The git-annex key of the content
+    key: AnnexKey
+    #: The http(s) URLs found for the content, in the order in which they are
+    #: tried by ``open()`` (see :meth:`DatasetAdapter.get_urls`)
+    urls: list[str]
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +160,20 @@ def is_http_url(s: str) -> bool:
     return s.lower().startswith(("http://", "https://"))
 
 
+def is_annex_initialized(path: str | Path) -> bool:
+    """Whether git-annex is initialized in the git repository at ``path``
+
+    That is, whether ``annex.uuid`` is set in its configuration, which
+    ``git annex init`` sets.  No ``git annex`` command is run.
+    """
+    r = subprocess.run(
+        ["git", "-C", str(path), "config", "--get", "annex.uuid"],
+        capture_output=True,
+        text=True,
+    )
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
 _aneksajo_cache: dict[str, bool] = {}
 
 
@@ -239,29 +269,28 @@ class DatasetAdapter:
     ) -> None:
         self.path = Path(path)
         self.mode_transparent = mode_transparent
-        ds = Dataset(path)
-        self.annex: Optional[AnnexRepo]
+        self.annex: Optional[AnnexRepo] = None
         #: Whether git-annex is initialized in the dataset (it is not after a
         #: plain ``git clone``)
-        self.annex_initialized = False
-        if isinstance(ds.repo, AnnexRepo):
-            self.annex_initialized = bool(ds.repo.config.get("annex.uuid"))
-            if self.annex_initialized or init_annex:
-                self.annex = ds.repo
-            else:
-                lgr.debug(
-                    "%s: git-annex not initialized and we were instructed not"
-                    " to initialize; will error out if reading annexed content",
-                    path,
-                )
-                self.annex = None
-                self.annex_disabled = True
+        self.annex_initialized = is_annex_initialized(self.path)
+        repo: GitRepo
+        if self.annex_initialized or init_annex:
+            repo = Dataset(path).repo
+            if isinstance(repo, AnnexRepo):
+                self.annex = repo
         else:
-            self.annex = None
-        self.commit_dt = datetime.fromtimestamp(
-            ds.repo.get_commit_date(), tz=timezone.utc
-        )
-        spec, explicit = resolve_backends(backends, config=ds.config)
+            lgr.debug(
+                "%s: git-annex not initialized and we were instructed not"
+                " to initialize; will error out if reading annexed content",
+                path,
+            )
+            # Not loaded by DataLad as a git-annex repository: checking whether
+            # a repository without git-annex initialized has a git-annex
+            # branch, it leaves the pipes of the `git` process unclosed.
+            repo = GitRepo(path)
+            self.annex_disabled = True
+        self.commit_dt = datetime.fromtimestamp(repo.get_commit_date(), tz=timezone.utc)
+        spec, explicit = resolve_backends(backends, config=repo.config)
         self._backends = create_backends(spec, path, caching, explicit=explicit)
 
     def close(self) -> None:
@@ -402,6 +431,31 @@ class DatasetAdapter:
                     ]
                 for p in paths:
                     yield base_stripped + "/" + p
+
+    def get_remote_content(self, relpath: str) -> Optional[RemoteContent]:
+        """Return the key and the URLs of the content of an annexed file that
+        is not present locally
+
+        Parameters
+        ----------
+        relpath : str
+            Path of the file relative to the top directory of the dataset.
+
+        Returns
+        -------
+        RemoteContent or None
+            `None` if the file is not annexed, if its content is present
+            locally, or if git-annex is not available in the dataset (see
+            ``init_annex``).  ``urls`` is empty if git-annex knows no http(s)
+            URL for the content, although :meth:`open` may still read it from
+            an S3 special remote with ``exporttree=yes``.
+        """
+        if self.annex is None:
+            return None
+        state, key = self.get_file_state(relpath)
+        if state is not FileState.NO_CONTENT or key is None:
+            return None
+        return RemoteContent(key=key, urls=list(self.get_urls(str(key))))
 
     @methodtools.lru_cache(maxsize=1)
     def _get_exporttree_remotes(self) -> list[dict[str, str]]:
@@ -821,6 +875,12 @@ class RemoteFilesystemAdapter:
         dsap, relpath = self.resolve_dataset(filepath)
         return cast(Tuple[FileState, Optional[AnnexKey]], dsap.get_file_state(relpath))
 
+    def get_remote_content(self, filepath: str | Path) -> Optional[RemoteContent]:
+        """Return the key and the URLs of the content of an annexed file that
+        is not present locally; see :meth:`DatasetAdapter.get_remote_content`"""
+        dsap, relpath = self.resolve_dataset(filepath)
+        return dsap.get_remote_content(relpath)
+
     def is_under_annex(self, filepath: str | Path) -> bool:
         """Tell whether a file is annexed"""
         dsap, relpath = self.resolve_dataset(filepath)
@@ -831,3 +891,47 @@ class RemoteFilesystemAdapter:
         """Return the date of ``HEAD`` in the dataset containing ``filepath``"""
         dsap, _ = self.resolve_dataset(filepath)
         return dsap.commit_dt
+
+
+def get_shared_adapter(
+    caching: bool,
+    mode_transparent: bool = False,
+    init_annex: bool = True,
+    backends: Optional[str] = None,
+) -> RemoteFilesystemAdapter:
+    """Return a :class:`RemoteFilesystemAdapter` for the files of any dataset,
+    shared by all callers passing the same options
+
+    The adapter is rooted at the filesystem root, so it takes the absolute path
+    of any file, and it is closed when the Python interpreter exits normally
+    (see :mod:`atexit`).  This suits code, such as a library, that opens files
+    over a long time and so cannot use an adapter as a context manager.
+
+    Parameters
+    ----------
+    caching : bool
+        Passed to the :class:`RemoteFilesystemAdapter`.
+    mode_transparent : bool
+        Passed to the :class:`RemoteFilesystemAdapter`.
+    init_annex : bool
+        Passed to the :class:`RemoteFilesystemAdapter`.
+    backends : str, optional
+        Passed to the :class:`RemoteFilesystemAdapter`.
+    """
+    # Cached on all the options, however they were passed
+    return _get_shared_adapter(caching, mode_transparent, init_annex, backends)
+
+
+@cache
+def _get_shared_adapter(
+    caching: bool, mode_transparent: bool, init_annex: bool, backends: Optional[str]
+) -> RemoteFilesystemAdapter:
+    adapter = RemoteFilesystemAdapter(
+        Path(os.path.abspath(os.sep)),
+        caching=caching,
+        mode_transparent=mode_transparent,
+        init_annex=init_annex,
+        backends=backends,
+    )
+    atexit.register(adapter.__exit__, None, None, None)
+    return adapter
